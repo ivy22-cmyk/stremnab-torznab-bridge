@@ -1,0 +1,31 @@
+services:
+  stremnab:
+    # For Raspberry Pi / prebuilt multi-arch deployment from GHCR, uncomment `image:`
+    # image: ghcr.io/ivy22-cmyk/stremnab-torznab-bridge:latest
+    build: .
+    container_name: stremnab
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8787:8787"
+    environment:
+      # Web UI user authentication (configured in Docker; protects Web UI and API key management).
+      # Set UI_AUTH=false (or leave AUTH_PASSWORD unset) for open local mode.
+      # - AUTH_USER=admin
+      # - AUTH_PASSWORD=replace-with-strong-password
+      # - UI_AUTH=false
+      # Optional static API key / enforcement for external clients calling /api
+      # (API keys can also be created & managed in the Web UI under the API Keys dialog).
+      # - API_KEY=replace-with-random-api-key
+      # - REQUIRE_API_KEY=false
+      - PORT=8787
+      - DATA_PATH=/data/config.json
+      # Set to true only if connecting to Stremio addons on localhost/LAN/Docker network
+      - ALLOW_PRIVATE_NETWORKS=false
+      # Filter out direct HTTP .mkv/.mp4 streams from /api (keeps infoHash, magnet:, and .torrent links)
+      - TORRENTS_ONLY=true
+      # Append [AddonName] at the end of release titles (set to none for pure title + XML metadata only)
+      - ADDON_TAG_POSITION=end
+    volumes:
+      - ./data:/data
