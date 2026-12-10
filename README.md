@@ -3,7 +3,6 @@
 > [!IMPORTANT]
 > **Disclaimer & Non-Affiliation**: Stremnab is an open protocol adapter that translates Stremio addon manifest/stream JSON responses into Torznab RSS/XML feeds. It does **not** host, index, cache, or distribute any media files or copyrighted content, and it does **not** include any built-in media sources, indexers, or API credentials. Users must supply their own third-party addon manifest URLs and download clients, and are solely responsible for ensuring their configuration and usage comply with applicable laws and terms of service. This project is not affiliated with, endorsed by, or connected to Stremio or any third-party addons or clients.
 >
-> **Contact**: For questions or legal/takedown inquiries, contact `ivy22.cmyk@gmail.com`.
 
 **Stremnab** is a lightweight Rust bridge that exposes Stremio addon manifests as a **Torznab** indexer for **HolyArrs**, **Prowlarr**, **Sonarr**, and **Radarr**.
 
