@@ -195,6 +195,11 @@ struct CinemetaCatalogResponse {
 }
 
 #[derive(Deserialize)]
+struct CinemetaMetaLookupResponse {
+    meta: Option<CinemetaMetaItem>,
+}
+
+#[derive(Deserialize)]
 struct CinemetaMetaItem {
     id: Option<String>,
     name: Option<String>,
@@ -1324,6 +1329,30 @@ async fn resolve_title_via_cinemeta(
     Ok(matches)
 }
 
+async fn resolve_imdb_title_via_cinemeta(
+    state: &AppState,
+    media_type: &str,
+    imdb_id: &str,
+) -> Option<String> {
+    let base = state.cinemeta_base.trim_end_matches('/');
+    let endpoint = format!("{base}/meta/{media_type}/{imdb_id}.json");
+    let url = Url::parse(&endpoint).ok()?;
+    let bytes = fetch_limited_bytes(
+        &state.http,
+        url,
+        MAX_MANIFEST_BYTES,
+        state.allow_private_networks,
+    )
+    .await
+    .ok()?;
+    let parsed: CinemetaMetaLookupResponse = serde_json::from_slice(&bytes).ok()?;
+    parsed
+        .meta?
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 async fn test_manifests(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1349,7 +1378,8 @@ async fn test_manifests(
 
     let (imdb_id, resolved_title, resolved_year, matches) =
         if let Some(id) = sanitize_imdb_id(query) {
-            (id, None, None, Vec::new())
+            let meta_title = resolve_imdb_title_via_cinemeta(&state, media_type, &id).await;
+            (id, meta_title, None, Vec::new())
         } else {
             match resolve_title_via_cinemeta(&state, media_type, query).await {
                 Ok(m) => {
@@ -1360,16 +1390,16 @@ async fn test_manifests(
             }
         };
 
-    let stream_id = if media_type == "series" {
+    let (stream_id, req_season_test, req_ep_test) = if media_type == "series" {
         let Some(s) = sanitize_positive_num(payload.season.as_ref(), "1") else {
             return (StatusCode::BAD_REQUEST, "Invalid season number").into_response();
         };
         let Some(e) = sanitize_positive_num(payload.ep.as_ref(), "1") else {
             return (StatusCode::BAD_REQUEST, "Invalid episode number").into_response();
         };
-        format!("{imdb_id}:{s}:{e}")
+        (format!("{imdb_id}:{s}:{e}"), Some(s), Some(e))
     } else {
-        imdb_id.clone()
+        (imdb_id.clone(), None, None)
     };
 
     let requested: HashSet<String> = payload
@@ -1402,6 +1432,9 @@ async fn test_manifests(
         let allow_private = state.allow_private_networks;
         let m_type = media_type.to_string();
         let s_id = stream_id.clone();
+        let r_title = resolved_title.clone();
+        let s_opt = req_season_test.clone();
+        let e_opt = req_ep_test.clone();
         async move {
             let start = Instant::now();
             let Some(endpoint) = build_stream_url(&entry.manifest_url, &m_type, &s_id) else {
@@ -1457,7 +1490,12 @@ async fn test_manifests(
                 .into_iter()
                 .take(8)
                 .filter_map(|st| {
-                    let parsed = parse_stream_entry(st)?;
+                    let parsed = parse_stream_entry(
+                        st,
+                        r_title.as_deref(),
+                        s_opt.as_deref(),
+                        e_opt.as_deref(),
+                    )?;
                     Some(StreamPreview {
                         title: parsed.clean_title,
                         size_bytes: parsed.size_bytes,
@@ -2031,7 +2069,33 @@ fn build_stream_summary(title: &str, combined_meta: &str) -> Option<String> {
     }
 }
 
-fn parse_stream_entry(st: StremioStream) -> Option<ParsedStream> {
+fn looks_like_server_label(clean_title: &str, media_title: Option<&str>) -> bool {
+    let lower = clean_title.to_ascii_lowercase();
+    if let Some(mt) = media_title {
+        if let Some(first_word) = mt
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|w| w.len() >= 3)
+        {
+            if lower.contains(&first_word.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+    }
+    has_any_meta_token(
+        &lower,
+        &[
+            "server", "mirror", "link", "stream", "backup", "hls", "m3u8", "embed",
+            "playdesi", "desiflix", "daily soaps",
+        ],
+    )
+}
+
+fn parse_stream_entry(
+    st: StremioStream,
+    media_title: Option<&str>,
+    season: Option<&str>,
+    episode: Option<&str>,
+) -> Option<ParsedStream> {
     let filename = st
         .behavior_hints
         .as_ref()
@@ -2055,7 +2119,27 @@ fn parse_stream_entry(st: StremioStream) -> Option<ParsedStream> {
         filename,
         st.name.as_deref(),
     );
-    let clean_title = enrich_clean_title(&base_title, &combined_meta);
+    let mut clean_title = enrich_clean_title(&base_title, &combined_meta);
+
+    if let Some(mt) = media_title.map(str::trim).filter(|s| !s.is_empty()) {
+        if looks_like_server_label(&clean_title, Some(mt)) {
+            let dot_name = mt.split_whitespace().collect::<Vec<_>>().join(".");
+            let prefix = match (season, episode) {
+                (Some(s), Some(e)) => {
+                    let s_num: u32 = s.parse().unwrap_or(1);
+                    let e_num: u32 = e.parse().unwrap_or(1);
+                    format!("{dot_name}.S{s_num:02}E{e_num:02}")
+                }
+                _ => dot_name,
+            };
+            let suffix = clean_title
+                .replace(['·', '•'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            clean_title = format!("{prefix} {suffix}");
+        }
+    }
 
     let size_bytes = st
         .behavior_hints
@@ -2233,9 +2317,13 @@ async fn torznab_api(
     let (clean_q, q_se) = extract_season_ep_from_query(raw_q);
     let is_tv = wants_tv || q_se.is_some();
 
-    let imdb_id = if !raw_imdb.is_empty() {
+    let primary_type = if is_tv { "series" } else { "movie" };
+    let (imdb_id, resolved_media_title) = if !raw_imdb.is_empty() {
         match sanitize_imdb_id(raw_imdb) {
-            Some(id) => id,
+            Some(id) => {
+                let title = resolve_imdb_title_via_cinemeta(&state, primary_type, &id).await;
+                (id, title)
+            }
             None => {
                 return xml_response(
                     StatusCode::BAD_REQUEST,
@@ -2245,14 +2333,14 @@ async fn torznab_api(
         }
     } else if !clean_q.is_empty() {
         if let Some(id) = sanitize_imdb_id(&clean_q) {
-            id
+            let title = resolve_imdb_title_via_cinemeta(&state, primary_type, &id).await;
+            (id, title)
         } else {
-            let primary_type = if is_tv { "series" } else { "movie" };
             match resolve_title_via_cinemeta(&state, primary_type, &clean_q).await {
-                Ok(m) => m[0].imdb_id.clone(),
+                Ok(m) => (m[0].imdb_id.clone(), Some(m[0].name.clone())),
                 Err(_) if !is_tv && t == "search" => {
                     match resolve_title_via_cinemeta(&state, "series", &clean_q).await {
-                        Ok(m) => m[0].imdb_id.clone(),
+                        Ok(m) => (m[0].imdb_id.clone(), Some(m[0].name.clone())),
                         Err(_) => {
                             println!("[API] t={t} q={raw_q:?} -> 0 items (title not found)");
                             return xml_response(StatusCode::OK, &render_rss(&[]));
@@ -2370,7 +2458,12 @@ async fn torznab_api(
         };
         let mut addon_items = Vec::new();
         for st in streams {
-            let Some(parsed) = parse_stream_entry(st) else {
+            let Some(parsed) = parse_stream_entry(
+                st,
+                resolved_media_title.as_deref(),
+                req_season.as_deref(),
+                req_ep.as_deref(),
+            ) else {
                 continue;
             };
             if state.torrents_only && !parsed.is_torrent {
@@ -2735,7 +2828,7 @@ async fn ui_page() -> Html<&'static str> {
     --md-error-container: rgba(239, 68, 68, 0.16);
     --md-ease: cubic-bezier(0.2, 0, 0, 1);
   }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+- { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body {
     font-family: "Google Sans", Roboto, Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -4719,6 +4812,10 @@ async fn ui_page() -> Html<&'static str> {
 mod tests {
     use super::*;
 
+    fn parse_stream_entry_plain(st: StremioStream) -> Option<ParsedStream> {
+        parse_stream_entry(st, None, None, None)
+    }
+
     #[test]
     fn test_constant_time_eq() {
         assert!(constant_time_eq("secret-123", "secret-123"));
@@ -5236,7 +5333,7 @@ mod tests {
 
     #[test]
     fn test_torrent_vs_direct_media_classification() {
-        let magnet_stream = parse_stream_entry(StremioStream {
+        let magnet_stream = parse_stream_entry_plain(StremioStream {
             name: None,
             title: Some("Movie.Magnet".to_string()),
             description: None,
@@ -5252,7 +5349,7 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef01234567")
         );
 
-        let dot_torrent = parse_stream_entry(StremioStream {
+        let dot_torrent = parse_stream_entry_plain(StremioStream {
             name: None,
             title: Some("Movie.Torrent".to_string()),
             description: None,
@@ -5264,7 +5361,7 @@ mod tests {
         .unwrap();
         assert!(dot_torrent.is_torrent);
 
-        let mkv_stream = parse_stream_entry(StremioStream {
+        let mkv_stream = parse_stream_entry_plain(StremioStream {
             name: None,
             title: Some("Movie.MKV".to_string()),
             description: None,
@@ -5280,7 +5377,7 @@ mod tests {
     #[test]
     fn test_generic_addon_title_and_metadata_parsing() {
         // Addon-style: line 1 has quality/codec icons, actual name in behaviorHints.filename
-        let mf_filename = parse_stream_entry(StremioStream {
+        let mf_filename = parse_stream_entry_plain(StremioStream {
             name: Some("SampleAddon | Midnight\n720p".to_string()),
             title: None,
             description: Some("📺 HDRip 🎞 avc 🎵 AAC\n💾 2.8 GB 👥 45".to_string()),
@@ -5299,7 +5396,7 @@ mod tests {
         assert!(mf_filename.size_bytes.is_some());
 
         // Folder-style metadata line `📂 ...`
-        let mf_folder = parse_stream_entry(StremioStream {
+        let mf_folder = parse_stream_entry_plain(StremioStream {
             name: None,
             title: Some("   ".to_string()),
             description: Some(
@@ -5316,7 +5413,7 @@ mod tests {
         assert_eq!(mf_folder.seeders, Some(4312));
 
         // Quality-only line 1 falls back to behaviorHints.filename
-        let quality_only = parse_stream_entry(StremioStream {
+        let quality_only = parse_stream_entry_plain(StremioStream {
             name: None,
             title: Some("1080p WEB-DL x265".to_string()),
             description: None,
@@ -5339,7 +5436,7 @@ mod tests {
         );
 
         // HTTPS/Debrid stream: size after word with 'hub'/'tb', missing metadata tags enriched from `name`/description, and default seeders populated
-        let debrid_stream = parse_stream_entry(StremioStream {
+        let debrid_stream = parse_stream_entry_plain(StremioStream {
             name: Some("DirectAddon Bridge · Main\n1080p • HEVC".to_string()),
             title: Some(
                 "Example.Movie.2026.1080p.WEB-DL.DDP5.1.ATMOS-RELEASEHUB\n💾 7.9 GB 🌐 English"
@@ -5358,6 +5455,27 @@ mod tests {
         assert!(debrid_stream.clean_title.contains("1080p"));
         assert!(debrid_stream.clean_title.contains("HEVC"));
         assert!(debrid_stream.clean_title.contains("English"));
+
+        // Server-only label stream (e.g., DesiFlix) prepends resolved show/movie title + SxxExx
+        let desi_stream = parse_stream_entry(
+            StremioStream {
+                name: Some("DesiFlix".to_string()),
+                title: Some("playdesi · Server 1".to_string()),
+                description: None,
+                info_hash: None,
+                url: Some("https://cdn.desiflix.example/stream/ep1.m3u8".to_string()),
+                sources: vec![],
+                behavior_hints: None,
+            },
+            Some("Koffee with Karan"),
+            Some("1"),
+            Some("1"),
+        )
+        .unwrap();
+        assert_eq!(
+            desi_stream.clean_title,
+            "Koffee.with.Karan.S01E01 playdesi Server 1"
+        );
 
         let tv_rss = render_rss(&[TorznabItem {
             title: format!("{} [DirectAddon]", debrid_stream.clean_title),
