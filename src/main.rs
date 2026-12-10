@@ -2185,15 +2185,25 @@ fn parse_stream_entry(
     } else {
         let u = st.url?;
         let u_trimmed = u.trim();
-        if u_trimmed.starts_with("magnet:") {
-            let hash = extract_btih_from_magnet(u_trimmed);
-            (u_trimmed.to_string(), hash, true)
+        if u_trimmed.len() >= 7 && u_trimmed[..7].eq_ignore_ascii_case("magnet:") {
+            let normalized_magnet = format!("magnet:{}", &u_trimmed[7..]);
+            let hash = extract_btih_from_magnet(&normalized_magnet);
+            (normalized_magnet, hash, true)
         } else {
             let parsed = Url::parse(u_trimmed).ok()?;
             if !matches!(parsed.scheme(), "http" | "https") {
                 return None;
             }
-            let is_dot_torrent = parsed.path().to_ascii_lowercase().ends_with(".torrent");
+            let lower_full = u_trimmed.to_ascii_lowercase();
+            let lower_path = parsed.path().to_ascii_lowercase();
+            let filename_is_torrent = filename
+                .map(|f| f.to_ascii_lowercase().ends_with(".torrent"))
+                .unwrap_or(false);
+            let is_dot_torrent = lower_path.ends_with(".torrent")
+                || lower_full.contains(".torrent?")
+                || lower_full.contains(".torrent&")
+                || lower_path.contains("/torrent/")
+                || filename_is_torrent;
             (u_trimmed.to_string(), None, is_dot_torrent)
         }
     };
