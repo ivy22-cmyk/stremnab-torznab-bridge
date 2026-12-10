@@ -2216,8 +2216,9 @@ fn parse_stream_entry(
         .iter()
         .any(|m| lower.contains(m))
     };
-    let seeders = parse_seeders_from_text(&combined_meta)
-        .or((!is_torrent || is_cached_debrid).then_some(100));
+    let seeders = parse_seeders_from_text(&combined_meta).or(Some(
+        if !is_torrent || is_cached_debrid { 100 } else { 1 },
+    ));
     let summary = build_stream_summary(&base_title, &combined_meta);
 
     Some(ParsedStream {
