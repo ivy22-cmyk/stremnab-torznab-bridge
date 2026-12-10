@@ -2084,8 +2084,17 @@ fn looks_like_server_label(clean_title: &str, media_title: Option<&str>) -> bool
     has_any_meta_token(
         &lower,
         &[
-            "server", "mirror", "link", "stream", "backup", "hls", "m3u8", "embed",
-            "playdesi", "desiflix", "daily soaps",
+            "server",
+            "mirror",
+            "link",
+            "stream",
+            "backup",
+            "hls",
+            "m3u8",
+            "embed",
+            "playdesi",
+            "desiflix",
+            "daily soaps",
         ],
     )
 }
