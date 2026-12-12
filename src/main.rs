@@ -1,6 +1,7 @@
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -82,6 +83,7 @@ struct AppState {
     config: Arc<RwLock<AppConfig>>,
     cache: Arc<RwLock<CacheMap>>,
     http: Client,
+    stream_http: Client,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +355,13 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
 
+    let stream_http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(Policy::none())
+        .user_agent(concat!("stremnab/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("failed to build streaming HTTP client");
+
     let state = AppState {
         admin_user,
         admin_password,
@@ -367,6 +376,7 @@ async fn main() {
         config: Arc::new(RwLock::new(initial_config)),
         cache: Arc::new(RwLock::new(HashMap::new())),
         http,
+        stream_http,
     };
 
     let app = build_app(state);
@@ -424,9 +434,113 @@ fn build_app(state: AppState) -> Router {
         .route("/logo.svg", get(logo_svg))
         .route("/api", get(torznab_api))
         .route("/api/", get(torznab_api))
+        .route("/proxy", get(proxy_stream_handler).head(proxy_stream_handler))
         .merge(ui_api)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn proxy_stream_handler(
+    State(state): State<AppState>,
+    method: Method,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !verify_torznab_api_key(&state, &params, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    let Some(raw_url) = params.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "Missing url parameter").into_response();
+    };
+    if raw_url.len() > MAX_URL_LEN * 2 {
+        return (StatusCode::BAD_REQUEST, "URL too long").into_response();
+    }
+
+    let Ok(mut current) = Url::parse(raw_url) else {
+        return (StatusCode::BAD_REQUEST, "Invalid url").into_response();
+    };
+    if current.scheme() != "http" && current.scheme() != "https" {
+        return (StatusCode::BAD_REQUEST, "Unsupported URL scheme").into_response();
+    }
+
+    let req_method = if method == Method::HEAD {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+
+    let mut hops = 0usize;
+    let resp = loop {
+        if let Err(reason) = ensure_safe_target(&current, state.allow_private_networks).await {
+            return (StatusCode::FORBIDDEN, reason).into_response();
+        }
+
+        let mut req = state.stream_http.request(req_method.clone(), current.clone());
+        if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        if let Some(ua) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()) {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        if let Some(acc) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+            req = req.header(reqwest::header::ACCEPT, acc);
+        }
+
+        let r = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("Upstream request failed: {e}"))
+                    .into_response();
+            }
+        };
+
+        if r.status().is_redirection() {
+            if hops >= 10 {
+                return (StatusCode::BAD_GATEWAY, "Too many redirects").into_response();
+            }
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                return (StatusCode::BAD_GATEWAY, "Redirect missing Location").into_response();
+            };
+            let Ok(next_url) = current.join(loc) else {
+                return (StatusCode::BAD_GATEWAY, "Invalid redirect Location").into_response();
+            };
+            if next_url.scheme() != "http" && next_url.scheme() != "https" {
+                return (StatusCode::BAD_GATEWAY, "Unsupported redirect scheme").into_response();
+            }
+            current = next_url;
+            hops += 1;
+            continue;
+        }
+
+        break r;
+    };
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for h in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_RANGE,
+        reqwest::header::ACCEPT_RANGES,
+        reqwest::header::CONTENT_DISPOSITION,
+    ] {
+        if let Some(val) = resp.headers().get(&h) {
+            if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
+                builder = builder.header(h.as_str(), hv);
+            }
+        }
+    }
+
+    if method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    builder
+        .body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn root_handler(
@@ -5091,6 +5205,11 @@ mod tests {
                 .redirect(Policy::none())
                 .build()
                 .unwrap(),
+            stream_http: Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(Policy::none())
+                .build()
+                .unwrap(),
         };
 
         // Test open local mode (no ADMIN_PASSWORD / UI_AUTH=false)
@@ -5626,6 +5745,7 @@ mod tests {
             config: Arc::new(RwLock::new(AppConfig::default())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             http: Client::new(),
+            stream_http: Client::new(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5805,6 +5925,7 @@ mod tests {
             config: Arc::new(RwLock::new(AppConfig::default())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             http: Client::new(),
+            stream_http: Client::new(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
