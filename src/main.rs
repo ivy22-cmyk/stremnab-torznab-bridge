@@ -434,7 +434,10 @@ fn build_app(state: AppState) -> Router {
         .route("/logo.svg", get(logo_svg))
         .route("/api", get(torznab_api))
         .route("/api/", get(torznab_api))
-        .route("/proxy", get(proxy_stream_handler).head(proxy_stream_handler))
+        .route(
+            "/proxy",
+            get(proxy_stream_handler).head(proxy_stream_handler),
+        )
         .merge(ui_api)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -450,7 +453,11 @@ async fn proxy_stream_handler(
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
 
-    let Some(raw_url) = params.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(raw_url) = params
+        .get("url")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return (StatusCode::BAD_REQUEST, "Missing url parameter").into_response();
     };
     if raw_url.len() > MAX_URL_LEN * 2 {
@@ -476,11 +483,16 @@ async fn proxy_stream_handler(
             return (StatusCode::FORBIDDEN, reason).into_response();
         }
 
-        let mut req = state.stream_http.request(req_method.clone(), current.clone());
+        let mut req = state
+            .stream_http
+            .request(req_method.clone(), current.clone());
         if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
             req = req.header(reqwest::header::RANGE, range);
         }
-        if let Some(ua) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()) {
+        if let Some(ua) = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+        {
             req = req.header(reqwest::header::USER_AGENT, ua);
         }
         if let Some(acc) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
@@ -490,7 +502,10 @@ async fn proxy_stream_handler(
         let r = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                return (StatusCode::BAD_GATEWAY, format!("Upstream request failed: {e}"))
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Upstream request failed: {e}"),
+                )
                     .into_response();
             }
         };
@@ -499,7 +514,11 @@ async fn proxy_stream_handler(
             if hops >= 10 {
                 return (StatusCode::BAD_GATEWAY, "Too many redirects").into_response();
             }
-            let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
                 return (StatusCode::BAD_GATEWAY, "Redirect missing Location").into_response();
             };
             let Ok(next_url) = current.join(loc) else {
