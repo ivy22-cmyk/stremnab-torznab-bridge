@@ -68,6 +68,36 @@ struct ApiKeyEntry {
 
 type CacheMap = HashMap<String, (Instant, Vec<TorznabItem>)>;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PluginDownloadJob {
+    #[serde(rename = "ID", default)]
+    id: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "Category", default)]
+    category: String,
+    #[serde(rename = "SavePath", default)]
+    save_path: String,
+    #[serde(rename = "ContentPath", default)]
+    content_path: String,
+    #[serde(rename = "Size", default)]
+    size: i64,
+    #[serde(rename = "Progress", default)]
+    progress: f64,
+    #[serde(rename = "Speed", default)]
+    speed: i64,
+    #[serde(rename = "ETA", default)]
+    eta: i64,
+    #[serde(rename = "State", default)]
+    state: String,
+    #[serde(rename = "Detail", default)]
+    detail: String,
+    #[serde(rename = "AddedAt", default)]
+    added_at: i64,
+    #[serde(rename = "DoneAt", default)]
+    done_at: i64,
+}
+
 #[derive(Clone)]
 struct AppState {
     admin_user: Option<String>,
@@ -82,6 +112,7 @@ struct AppState {
     cinemeta_base: String,
     config: Arc<RwLock<AppConfig>>,
     cache: Arc<RwLock<CacheMap>>,
+    plugin_jobs: Arc<RwLock<Vec<PluginDownloadJob>>>,
     http: Client,
     stream_http: Client,
 }
@@ -375,6 +406,7 @@ async fn main() {
         cinemeta_base: DEFAULT_CINEMETA_BASE.to_string(),
         config: Arc::new(RwLock::new(initial_config)),
         cache: Arc::new(RwLock::new(HashMap::new())),
+        plugin_jobs: Arc::new(RwLock::new(Vec::new())),
         http,
         stream_http,
     };
@@ -438,6 +470,10 @@ fn build_app(state: AppState) -> Router {
             "/proxy",
             get(proxy_stream_handler).head(proxy_stream_handler),
         )
+        .route("/sabnzbd", get(sabnzbd_api_handler))
+        .route("/sabnzbd/", get(sabnzbd_api_handler))
+        .route("/sabnzbd/api", get(sabnzbd_api_handler))
+        .route("/sabnzbd/jobs", post(sabnzbd_push_jobs_handler))
         .merge(ui_api)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -560,6 +596,201 @@ async fn proxy_stream_handler(
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn sabnzbd_push_jobs_handler(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(jobs): Json<Vec<PluginDownloadJob>>,
+) -> Response {
+    if !verify_torznab_api_key(&state, &params, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    let mut guard = state.plugin_jobs.write().await;
+    *guard = jobs;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn format_sab_size(bytes: i64) -> String {
+    let b = bytes.max(0) as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.2} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.2} KB", b / 1024.0)
+    } else {
+        format!("{} B", bytes.max(0))
+    }
+}
+
+fn format_sab_eta(secs: i64) -> String {
+    let s = secs.max(0);
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let rem = s % 60;
+    format!("{h}:{m:02}:{rem:02}")
+}
+
+async fn sabnzbd_api_handler(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !verify_torznab_api_key(&state, &params, &headers).await {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": false, "error": "API Key Incorrect"})),
+        )
+            .into_response();
+    }
+
+    let mode = params
+        .get("mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "queue".to_string());
+
+    let jobs = state.plugin_jobs.read().await.clone();
+
+    match mode.as_str() {
+        "version" => Json(serde_json::json!({"version": "4.3.2"})).into_response(),
+        "auth" => Json(serde_json::json!({"auth": "apikey"})).into_response(),
+        "get_config" => Json(serde_json::json!({
+            "config": {
+                "misc": {
+                    "complete_dir": "/config/plugins/stremnab/data/downloads",
+                    "download_dir": "/config/plugins/stremnab/data/downloads"
+                },
+                "categories": [
+                    {"name": "*"},
+                    {"name": "holyarrs"}
+                ]
+            }
+        }))
+        .into_response(),
+        "queue" | "fullstatus" | "status" => {
+            let mut active_slots = Vec::new();
+            let mut total_bytes: i64 = 0;
+            let mut left_bytes: i64 = 0;
+            let mut total_speed: i64 = 0;
+            let mut max_eta: i64 = 0;
+            let mut any_downloading = false;
+
+            for (idx, j) in jobs.iter().enumerate() {
+                if !matches!(j.state.as_str(), "queued" | "downloading" | "paused") {
+                    continue;
+                }
+                let pct = (j.progress.clamp(0.0, 1.0) * 100.0).round() as i64;
+                let done_b = ((j.size.max(0) as f64) * j.progress.clamp(0.0, 1.0)) as i64;
+                let rem_b = (j.size.max(0) - done_b).max(0);
+                total_bytes += j.size.max(0);
+                left_bytes += rem_b;
+                if j.state == "downloading" {
+                    any_downloading = true;
+                    total_speed += j.speed.max(0);
+                    if j.eta > max_eta {
+                        max_eta = j.eta;
+                    }
+                }
+                let sab_status = match j.state.as_str() {
+                    "downloading" => "Downloading",
+                    "paused" => "Paused",
+                    _ => "Queued",
+                };
+                let cat = if j.category.is_empty() {
+                    "holyarrs"
+                } else {
+                    &j.category
+                };
+                active_slots.push(serde_json::json!({
+                    "index": idx,
+                    "nzo_id": j.id,
+                    "filename": j.name,
+                    "cat": cat,
+                    "status": sab_status,
+                    "mb": format!("{:.2}", j.size.max(0) as f64 / (1024.0 * 1024.0)),
+                    "mbleft": format!("{:.2}", rem_b as f64 / (1024.0 * 1024.0)),
+                    "percentage": pct.to_string(),
+                    "size": format_sab_size(j.size),
+                    "sizeleft": format_sab_size(rem_b),
+                    "timeleft": format_sab_eta(j.eta),
+                    "priority": "Normal"
+                }));
+            }
+
+            let speed_kb = total_speed as f64 / 1024.0;
+            let speed_mb = total_speed as f64 / (1024.0 * 1024.0);
+            let status_str = if any_downloading {
+                "Downloading"
+            } else {
+                "Idle"
+            };
+            Json(serde_json::json!({
+                "queue": {
+                    "version": "4.3.2",
+                    "status": status_str,
+                    "paused": false,
+                    "speed": format!("{:.1} M", speed_mb),
+                    "kbpersec": format!("{:.1}", speed_kb),
+                    "mb": format!("{:.2}", total_bytes as f64 / (1024.0 * 1024.0)),
+                    "mbleft": format!("{:.2}", left_bytes as f64 / (1024.0 * 1024.0)),
+                    "size": format_sab_size(total_bytes),
+                    "sizeleft": format_sab_size(left_bytes),
+                    "timeleft": format_sab_eta(max_eta),
+                    "noofslots": active_slots.len(),
+                    "noofslots_total": active_slots.len(),
+                    "slots": active_slots
+                }
+            }))
+            .into_response()
+        }
+        "history" => {
+            let mut hist_slots = Vec::new();
+            for j in jobs.iter() {
+                if !matches!(j.state.as_str(), "finished" | "failed") {
+                    continue;
+                }
+                let sab_status = if j.state == "finished" {
+                    "Completed"
+                } else {
+                    "Failed"
+                };
+                let fail_msg = if j.state == "failed" {
+                    j.detail.as_str()
+                } else {
+                    ""
+                };
+                let cat = if j.category.is_empty() {
+                    "holyarrs"
+                } else {
+                    &j.category
+                };
+                hist_slots.push(serde_json::json!({
+                    "nzo_id": j.id,
+                    "name": j.name,
+                    "nzb_name": format!("{}.nzb", j.name),
+                    "category": cat,
+                    "status": sab_status,
+                    "fail_message": fail_msg,
+                    "bytes": j.size.max(0),
+                    "size": format_sab_size(j.size),
+                    "completed": j.done_at,
+                    "storage": j.content_path,
+                    "download_time": (j.done_at - j.added_at).max(0)
+                }));
+            }
+            Json(serde_json::json!({
+                "history": {
+                    "noofslots": hist_slots.len(),
+                    "total_size": format_sab_size(jobs.iter().filter(|j| j.state == "finished").map(|j| j.size.max(0)).sum()),
+                    "slots": hist_slots
+                }
+            }))
+            .into_response()
+        }
+        _ => Json(serde_json::json!({"status": true})).into_response(),
+    }
 }
 
 async fn root_handler(
@@ -5219,6 +5450,7 @@ mod tests {
             cinemeta_base: mock_base.clone(),
             config: Arc::new(RwLock::new(cfg)),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            plugin_jobs: Arc::new(RwLock::new(Vec::new())),
             http: Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(Policy::none())
@@ -5763,6 +5995,7 @@ mod tests {
             cinemeta_base: DEFAULT_CINEMETA_BASE.to_string(),
             config: Arc::new(RwLock::new(AppConfig::default())),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            plugin_jobs: Arc::new(RwLock::new(Vec::new())),
             http: Client::new(),
             stream_http: Client::new(),
         };
@@ -5943,6 +6176,7 @@ mod tests {
             cinemeta_base: DEFAULT_CINEMETA_BASE.to_string(),
             config: Arc::new(RwLock::new(AppConfig::default())),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            plugin_jobs: Arc::new(RwLock::new(Vec::new())),
             http: Client::new(),
             stream_http: Client::new(),
         };
