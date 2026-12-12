@@ -411,13 +411,50 @@ async fn main() {
         stream_http,
     };
 
-    let app = build_app(state);
+    let sabnzbd_port: Option<u16> = env::var("SABNZBD_PORT")
+        .ok()
+        .and_then(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            if t.is_empty() || matches!(t.as_str(), "0" | "off" | "false" | "none") {
+                None
+            } else {
+                t.parse::<u16>().ok().filter(|&p| p > 0)
+            }
+        })
+        .or_else(|| {
+            if env::var("SABNZBD_PORT").is_err() {
+                Some(8788)
+            } else {
+                None
+            }
+        });
+
+    let app = build_app(state.clone());
 
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("failed to bind port");
     println!("Listening on {addr}");
+
+    if let Some(sab_port) = sabnzbd_port {
+        if sab_port != port {
+            let sab_app = build_sabnzbd_app(state);
+            let sab_addr = format!("0.0.0.0:{sab_port}");
+            let sab_listener = tokio::net::TcpListener::bind(&sab_addr)
+                .await
+                .expect("failed to bind SABNZBD_PORT");
+            println!("SABnzbd API listening on {sab_addr}");
+
+            let main_srv = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+            let sab_srv =
+                axum::serve(sab_listener, sab_app).with_graceful_shutdown(shutdown_signal());
+            let (r1, r2) = tokio::join!(main_srv, sab_srv);
+            r1.expect("server error");
+            r2.expect("sabnzbd server error");
+            return;
+        }
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -436,6 +473,19 @@ async fn load_config(data_path: &Path) -> AppConfig {
         }),
         Err(_) => AppConfig::default(),
     }
+}
+
+fn build_sabnzbd_app(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_check))
+        .route("/", get(sabnzbd_api_handler))
+        .route("/api", get(sabnzbd_api_handler))
+        .route("/api/", get(sabnzbd_api_handler))
+        .route("/sabnzbd", get(sabnzbd_api_handler))
+        .route("/sabnzbd/", get(sabnzbd_api_handler))
+        .route("/sabnzbd/api", get(sabnzbd_api_handler))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
 }
 
 fn build_app(state: AppState) -> Router {

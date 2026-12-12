@@ -57,7 +57,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /tmp/stremnab /usr/local/bin/stremnab
 VOLUME /data
-EXPOSE 8787
+EXPOSE 8787 8788
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   CMD wget -qO- http://127.0.0.1:${PORT:-8787}/health >/dev/null 2>&1 || exit 1
 CMD ["stremnab"]

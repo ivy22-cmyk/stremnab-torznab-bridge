@@ -9,6 +9,7 @@ services:
       - no-new-privileges:true
     ports:
       - "8787:8787"
+      - "8788:8788"
     environment:
       # Web UI user authentication (configured in Docker; protects Web UI and API key management).
       # Set UI_AUTH=false (or leave AUTH_PASSWORD unset) for open local mode.
@@ -20,6 +21,7 @@ services:
       # - API_KEY=replace-with-random-api-key
       # - REQUIRE_API_KEY=false
       - PORT=8787
+      - SABNZBD_PORT=8788
       - DATA_PATH=/data/config.json
       # Set to true only if connecting to Stremio addons on localhost/LAN/Docker network
       - ALLOW_PRIVATE_NETWORKS=false
